@@ -11,6 +11,8 @@ from app.config import Settings, load_settings
 from app.db import build_engine, build_session_factory, check_db_connection
 from app.email_sender import BrevoEmailSender, EmailSender
 from app.routes_auth import router as auth_router
+from app.routes_drives import router as drives_router
+from app.routes_profile import router as profile_router
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,8 @@ def create_app(
         )
 
     app.include_router(auth_router)
+    app.include_router(profile_router)
+    app.include_router(drives_router)
 
     return app
 
