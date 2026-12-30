@@ -52,6 +52,18 @@ def _parse_positive_int(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _parse_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"Environment variable {name} must be true or false")
+
+
 def _load_env_files() -> None:
     # Load repo root .env and backend/.env without overriding real environment variables.
     load_dotenv(REPO_ROOT / ".env", override=False)
@@ -71,10 +83,22 @@ class Settings:
     db_connect_timeout_seconds: int = 10
     db_pool_timeout_seconds: int = 10
     db_pool_recycle_seconds: int = 300
+    session_ttl_hours: int = 168
+    login_code_ttl_minutes: int = 10
+    login_code_max_attempts: int = 5
+    login_code_cooldown_seconds: int = 60
+    login_code_daily_limit_per_email: int = 5
+    global_daily_email_cap: int = 250
+    brevo_timeout_seconds: int = 10
+    cookie_secure: bool = True
 
     @property
     def student_email_pattern(self) -> re.Pattern[str]:
         return re.compile(self.student_email_regex)
+
+    @property
+    def session_ttl_seconds(self) -> int:
+        return self.session_ttl_hours * 3600
 
 
 def load_settings(
@@ -153,4 +177,16 @@ def load_settings(
         db_pool_recycle_seconds=_parse_positive_int(
             source, "DB_POOL_RECYCLE_SECONDS", 300
         ),
+        session_ttl_hours=_parse_positive_int(source, "SESSION_TTL_HOURS", 168),
+        login_code_ttl_minutes=_parse_positive_int(source, "LOGIN_CODE_TTL_MINUTES", 10),
+        login_code_max_attempts=_parse_positive_int(source, "LOGIN_CODE_MAX_ATTEMPTS", 5),
+        login_code_cooldown_seconds=_parse_positive_int(
+            source, "LOGIN_CODE_COOLDOWN_SECONDS", 60
+        ),
+        login_code_daily_limit_per_email=_parse_positive_int(
+            source, "LOGIN_CODE_DAILY_LIMIT_PER_EMAIL", 5
+        ),
+        global_daily_email_cap=_parse_positive_int(source, "GLOBAL_DAILY_EMAIL_CAP", 250),
+        brevo_timeout_seconds=_parse_positive_int(source, "BREVO_TIMEOUT_SECONDS", 10),
+        cookie_secure=_parse_bool(source, "COOKIE_SECURE", True),
     )
