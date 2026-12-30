@@ -20,6 +20,18 @@ class EmailSender(Protocol):
     def send_login_code(self, to_email: str, code: str, ttl_minutes: int) -> None:
         ...
 
+    def send_drive_reminder(
+        self,
+        to_email: str,
+        *,
+        company: str,
+        role_title: str,
+        deadline_ist: str,
+        eligibility_status: str,
+        reasons: list[str],
+    ) -> None:
+        ...
+
 
 class BrevoEmailSender:
     def __init__(
@@ -33,7 +45,7 @@ class BrevoEmailSender:
         self._timeout = settings.brevo_timeout_seconds
         self._transport = transport
 
-    def send_login_code(self, to_email: str, code: str, ttl_minutes: int) -> None:
+    def _send_email(self, *, to_email: str, subject: str, text_content: str) -> None:
         if not self._api_key or not self._sender_email:
             logger.warning("Brevo email settings are not configured")
             raise EmailSendError("Email service is not configured")
@@ -41,12 +53,8 @@ class BrevoEmailSender:
         payload = {
             "sender": {"name": "DriveAlert", "email": self._sender_email},
             "to": [{"email": to_email}],
-            "subject": "Your DriveAlert login code",
-            "textContent": (
-                f"Your DriveAlert login code is: {code}\n\n"
-                f"It expires in {ttl_minutes} minutes and can be used once.\n"
-                "If you did not request this code, you can ignore this email."
-            ),
+            "subject": subject,
+            "textContent": text_content,
         }
         headers = {
             "api-key": self._api_key,
@@ -67,3 +75,41 @@ class BrevoEmailSender:
         if response.status_code < 200 or response.status_code >= 300:
             logger.warning("Brevo returned HTTP %s", response.status_code)
             raise EmailSendError("Email service rejected request")
+
+    def send_login_code(self, to_email: str, code: str, ttl_minutes: int) -> None:
+        self._send_email(
+            to_email=to_email,
+            subject="Your DriveAlert login code",
+            text_content=(
+                f"Your DriveAlert login code is: {code}\n\n"
+                f"It expires in {ttl_minutes} minutes and can be used once.\n"
+                "If you did not request this code, you can ignore this email."
+            ),
+        )
+
+    def send_drive_reminder(
+        self,
+        to_email: str,
+        *,
+        company: str,
+        role_title: str,
+        deadline_ist: str,
+        eligibility_status: str,
+        reasons: list[str],
+    ) -> None:
+        if eligibility_status == "eligible":
+            elig_line = "Eligibility: Eligible based on your current profile."
+        else:
+            missing = "; ".join(reasons) if reasons else "Complete your profile to confirm."
+            elig_line = f"Eligibility: Incomplete profile ({missing})."
+
+        self._send_email(
+            to_email=to_email,
+            subject=f"DriveAlert reminder: {company} ({role_title}) closes soon",
+            text_content=(
+                f"Reminder: {company} — {role_title} closes at {deadline_ist}.\n\n"
+                f"{elig_line}\n\n"
+                "If you have already applied, please mark it as applied in DriveAlert.\n"
+                "Verify with the official notice."
+            ),
+        )

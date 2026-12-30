@@ -13,6 +13,7 @@ from app.email_sender import BrevoEmailSender, EmailSender
 from app.routes_auth import router as auth_router
 from app.routes_drives import router as drives_router
 from app.routes_profile import router as profile_router
+from app.routes_reminders import router as reminders_router
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ def create_app(
     app.include_router(auth_router)
     app.include_router(profile_router)
     app.include_router(drives_router)
+    app.include_router(reminders_router)
 
     return app
 

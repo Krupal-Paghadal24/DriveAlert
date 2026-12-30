@@ -91,6 +91,9 @@ class Settings:
     global_daily_email_cap: int = 250
     brevo_timeout_seconds: int = 10
     cookie_secure: bool = True
+    reminder_secret: str | None = field(default=None, repr=False)
+    reminder_pending_stale_minutes: int = 15
+    reminder_max_attempts: int = 3
 
     @property
     def student_email_pattern(self) -> re.Pattern[str]:
@@ -156,6 +159,13 @@ def load_settings(
         else None
     )
 
+    reminder_secret_raw = source.get("REMINDER_SECRET")
+    reminder_secret = (
+        reminder_secret_raw.strip()
+        if reminder_secret_raw and reminder_secret_raw.strip()
+        else None
+    )
+
     cors_raw = source.get("CORS_ORIGINS", "http://localhost:5173")
     cors_origins = parse_origins(cors_raw) or ("http://localhost:5173",)
 
@@ -189,4 +199,9 @@ def load_settings(
         global_daily_email_cap=_parse_positive_int(source, "GLOBAL_DAILY_EMAIL_CAP", 250),
         brevo_timeout_seconds=_parse_positive_int(source, "BREVO_TIMEOUT_SECONDS", 10),
         cookie_secure=_parse_bool(source, "COOKIE_SECURE", True),
+        reminder_secret=reminder_secret,
+        reminder_pending_stale_minutes=_parse_positive_int(
+            source, "REMINDER_PENDING_STALE_MINUTES", 15
+        ),
+        reminder_max_attempts=_parse_positive_int(source, "REMINDER_MAX_ATTEMPTS", 3),
     )
