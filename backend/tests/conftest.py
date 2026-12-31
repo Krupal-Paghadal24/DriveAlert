@@ -11,6 +11,10 @@ from sqlalchemy.orm import sessionmaker
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 os.environ.setdefault("SESSION_SECRET", "test-session-secret-not-real")
 os.environ.setdefault("STUDENT_EMAIL_REGEX", r"^202512\d{3}@dau\.ac\.in$")
+os.environ.setdefault(
+    "APPROVED_STUDENT_EMAILS",
+    ",".join(f"202512{i:03d}@dau.ac.in" for i in range(1, 21)),
+)
 os.environ.setdefault("SPC_EMAILS", "spc@dau.ac.in")
 os.environ.setdefault("ADMIN_EMAILS", "admin@dau.ac.in")
 
@@ -23,6 +27,7 @@ def make_test_env(**overrides: str) -> dict[str, str]:
         "DATABASE_URL": "sqlite:///:memory:",
         "SESSION_SECRET": "super-secret-value-for-tests",
         "STUDENT_EMAIL_REGEX": r"^202512\d{3}@dau\.ac\.in$",
+        "APPROVED_STUDENT_EMAILS": ",".join(f"202512{i:03d}@dau.ac.in" for i in range(1, 21)),
         "SPC_EMAILS": "spc@dau.ac.in",
         "ADMIN_EMAILS": "admin@dau.ac.in",
     }

@@ -4,13 +4,14 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.auth import AuthenticatedUser, get_current_user, require_roles, verify_origin
+from app.config import Settings
 from app.db import get_db
 from app.eligibility import as_utc, derive_drive_status, evaluate_eligibility
 from app.models import Application, Drive, User, utcnow
@@ -19,10 +20,14 @@ from app.schemas import (
     ApplicationResponse,
     DriveCancelRequest,
     DriveCreateRequest,
+    DriveOverviewItem,
+    DriveOverviewResponse,
     DriveResponse,
     DriveUpdateRequest,
     EligibilityResponse,
+    OverviewStudentItem,
 )
+from app.security import Role, derive_role
 
 router = APIRouter(tags=["drives"])
 
@@ -62,10 +67,24 @@ def _write_guard(db: Session):
 def _build_drive_response(
     drive: Drive,
     user: User,
+    role: Role,
     applied_at: datetime | None,
     now: datetime,
 ) -> DriveResponse:
-    eligibility = evaluate_eligibility(user, drive)
+    if role == "student":
+        eligibility = evaluate_eligibility(user, drive)
+        applied_value: bool | None = applied_at is not None
+        applied_at_value: datetime | None = as_utc(applied_at) if applied_at is not None else None
+        eligibility_value: EligibilityResponse | None = EligibilityResponse(
+            eligible=eligibility.eligible,
+            status=eligibility.status,
+            reasons=eligibility.reasons,
+        )
+    else:
+        applied_value = None
+        applied_at_value = None
+        eligibility_value = None
+
     return DriveResponse(
         id=drive.id,
         company=drive.company,
@@ -82,13 +101,9 @@ def _build_drive_response(
         status=derive_drive_status(drive, now),
         version=drive.version,
         updated_at=as_utc(drive.updated_at),
-        applied=applied_at is not None,
-        applied_at=as_utc(applied_at) if applied_at is not None else None,
-        eligibility=EligibilityResponse(
-            eligible=eligibility.eligible,
-            status=eligibility.status,
-            reasons=eligibility.reasons,
-        ),
+        applied=applied_value,
+        applied_at=applied_at_value,
+        eligibility=eligibility_value,
     )
 
 
@@ -110,16 +125,105 @@ def list_drives(
     drives = db.execute(
         select(Drive).order_by(Drive.deadline_at.asc(), Drive.id.asc())
     ).scalars().all()
-    applied_rows = db.execute(
-        select(Application.drive_id, Application.applied_at).where(
-            Application.user_id == current.user.id
-        )
-    ).all()
-    applied_map = {row.drive_id: row.applied_at for row in applied_rows}
+    applied_map: dict[int, datetime] = {}
+    if current.role == "student":
+        applied_rows = db.execute(
+            select(Application.drive_id, Application.applied_at).where(
+                Application.user_id == current.user.id
+            )
+        ).all()
+        applied_map = {row.drive_id: row.applied_at for row in applied_rows}
     return [
-        _build_drive_response(drive, current.user, applied_map.get(drive.id), now)
+        _build_drive_response(drive, current.user, current.role, applied_map.get(drive.id), now)
         for drive in drives
     ]
+
+
+@router.get("/drives/overview", response_model=DriveOverviewResponse)
+def drives_overview(
+    request: Request,
+    _current: AuthenticatedUser = Depends(require_roles("spc", "admin")),
+    db: Session = Depends(get_db),
+) -> DriveOverviewResponse:
+    settings: Settings = request.app.state.settings
+    now = utcnow()
+
+    drives = db.execute(
+        select(Drive).order_by(Drive.deadline_at.asc(), Drive.id.asc())
+    ).scalars().all()
+    users = db.execute(select(User).order_by(User.id.asc())).scalars().all()
+    user_by_email = {u.email: u for u in users}
+
+    if settings.allow_any_student_matching_regex:
+        approved_emails = sorted(
+            u.email for u in users if derive_role(u.email, settings) == "student"
+        )
+    else:
+        approved_emails = sorted(
+            email
+            for email in settings.approved_student_emails
+            if derive_role(email, settings) == "student"
+        )
+
+    applied_pairs = set(db.execute(select(Application.user_id, Application.drive_id)).all())
+
+    # Build a lightweight list of (email, user_or_empty_virtual_user, user_id_or_none)
+    student_entries: list[tuple[str, User, int | None]] = []
+    for email in approved_emails:
+        existing_user = user_by_email.get(email)
+        if existing_user is not None:
+            student_entries.append((email, existing_user, existing_user.id))
+        else:
+            student_entries.append((email, User(email=email), None))
+
+    items: list[DriveOverviewItem] = []
+    for drive in drives:
+        eligible_students: list[OverviewStudentItem] = []
+        applied_students: list[OverviewStudentItem] = []
+        not_applied_students: list[OverviewStudentItem] = []
+        incomplete_profile_students: list[OverviewStudentItem] = []
+        ineligible_count = 0
+
+        for email, user_obj, user_id in student_entries:
+            student_item = OverviewStudentItem(name=user_obj.name, email=email)
+            has_applied = user_id is not None and (user_id, drive.id) in applied_pairs
+            if has_applied:
+                applied_students.append(student_item)
+            else:
+                not_applied_students.append(student_item)
+
+            eligibility = evaluate_eligibility(user_obj, drive)
+            if eligibility.status == "eligible":
+                eligible_students.append(student_item)
+            elif eligibility.status == "incomplete_profile":
+                incomplete_profile_students.append(student_item)
+            else:
+                ineligible_count += 1
+
+        items.append(
+            DriveOverviewItem(
+                drive_id=drive.id,
+                company=drive.company,
+                role_title=drive.role_title,
+                deadline_at=as_utc(drive.deadline_at),
+                status=derive_drive_status(drive, now),
+                total_approved_students=len(student_entries),
+                eligible_count=len(eligible_students),
+                ineligible_count=ineligible_count,
+                incomplete_profile_count=len(incomplete_profile_students),
+                applied_count=len(applied_students),
+                not_applied_count=len(not_applied_students),
+                eligible_students=eligible_students,
+                applied_students=applied_students,
+                not_applied_students=not_applied_students,
+                incomplete_profile_students=incomplete_profile_students,
+            )
+        )
+
+    return DriveOverviewResponse(
+        uses_wildcard_student_list=settings.allow_any_student_matching_regex,
+        items=items,
+    )
 
 
 @router.get("/drives/{drive_id}", response_model=DriveResponse)
@@ -131,8 +235,12 @@ def get_drive(
     drive = db.get(Drive, drive_id)
     if drive is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Drive not found")
-    applied_at = _get_own_applied_at(db, current.user.id, drive.id)
-    return _build_drive_response(drive, current.user, applied_at, utcnow())
+    applied_at = (
+        _get_own_applied_at(db, current.user.id, drive.id)
+        if current.role == "student"
+        else None
+    )
+    return _build_drive_response(drive, current.user, current.role, applied_at, utcnow())
 
 
 @router.post(
@@ -176,7 +284,7 @@ def create_drive(
         db.commit()
         db.refresh(drive)
 
-    return _build_drive_response(drive, current.user, None, now)
+    return _build_drive_response(drive, current.user, current.role, None, now)
 
 
 @router.patch(
@@ -247,8 +355,12 @@ def update_drive(
         drive = db.get(Drive, drive_id)
         db.refresh(drive)
 
-    applied_at = _get_own_applied_at(db, current.user.id, drive_id)
-    return _build_drive_response(drive, current.user, applied_at, now)
+    applied_at = (
+        _get_own_applied_at(db, current.user.id, drive_id)
+        if current.role == "student"
+        else None
+    )
+    return _build_drive_response(drive, current.user, current.role, applied_at, now)
 
 
 @router.post(
@@ -299,8 +411,12 @@ def cancel_drive(
         drive = db.get(Drive, drive_id)
         db.refresh(drive)
 
-    applied_at = _get_own_applied_at(db, current.user.id, drive_id)
-    return _build_drive_response(drive, current.user, applied_at, now)
+    applied_at = (
+        _get_own_applied_at(db, current.user.id, drive_id)
+        if current.role == "student"
+        else None
+    )
+    return _build_drive_response(drive, current.user, current.role, applied_at, now)
 
 
 @router.post(
@@ -310,7 +426,7 @@ def cancel_drive(
 )
 def mark_applied(
     drive_id: int,
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser = Depends(require_roles("student")),
     db: Session = Depends(get_db),
 ) -> ApplicationResponse:
     now = utcnow()
@@ -358,7 +474,7 @@ def mark_applied(
 )
 def unmark_applied(
     drive_id: int,
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser = Depends(require_roles("student")),
     db: Session = Depends(get_db),
 ) -> ApplicationResponse:
     with _write_guard(db):
@@ -379,7 +495,7 @@ def unmark_applied(
 
 @router.get("/applications", response_model=list[ApplicationListItem])
 def list_own_applications(
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser = Depends(require_roles("student")),
     db: Session = Depends(get_db),
 ) -> list[ApplicationListItem]:
     now = utcnow()

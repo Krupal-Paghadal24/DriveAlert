@@ -290,9 +290,37 @@ class DriveResponse(BaseModel):
     status: DriveStatus
     version: int
     updated_at: datetime
-    applied: bool
+    applied: bool | None = None
     applied_at: datetime | None = None
-    eligibility: EligibilityResponse
+    eligibility: EligibilityResponse | None = None
+
+
+class OverviewStudentItem(BaseModel):
+    name: str | None = None
+    email: str
+
+
+class DriveOverviewItem(BaseModel):
+    drive_id: int
+    company: str
+    role_title: str
+    deadline_at: datetime
+    status: DriveStatus
+    total_approved_students: int
+    eligible_count: int
+    ineligible_count: int
+    incomplete_profile_count: int
+    applied_count: int
+    not_applied_count: int
+    eligible_students: list[OverviewStudentItem]
+    applied_students: list[OverviewStudentItem]
+    not_applied_students: list[OverviewStudentItem]
+    incomplete_profile_students: list[OverviewStudentItem]
+
+
+class DriveOverviewResponse(BaseModel):
+    uses_wildcard_student_list: bool = False
+    items: list[DriveOverviewItem]
 
 
 class ApplicationResponse(BaseModel):

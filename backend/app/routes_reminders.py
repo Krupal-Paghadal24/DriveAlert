@@ -3,11 +3,12 @@ from __future__ import annotations
 import hmac
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -16,7 +17,8 @@ from app.config import Settings
 from app.db import get_db
 from app.eligibility import as_utc, evaluate_eligibility
 from app.email_sender import EmailSendError, EmailSender
-from app.models import Application, Drive, LoginCode, Reminder, User, utcnow
+from app.models import Application, Drive, Reminder, User, utcnow
+from app.quota import count_emails_sent_today
 from app.security import derive_role
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ class ReminderRunResponse(BaseModel):
     failed: int
     skipped: int
     stopped_due_to_daily_cap: bool
+    has_more: bool = False
 
 
 def _is_postgresql(db: Session) -> bool:
@@ -50,19 +53,6 @@ def _format_deadline_ist(dt: datetime) -> str:
     return ist_dt.strftime("%d %b %Y, %I:%M %p IST")
 
 
-def _emails_sent_today(db: Session, day_start: datetime) -> int:
-    login_count = db.execute(
-        select(func.count(LoginCode.id)).where(LoginCode.created_at >= day_start)
-    ).scalar_one()
-    reminder_count = db.execute(
-        select(func.count(Reminder.id)).where(
-            Reminder.status == "sent",
-            Reminder.sent_at >= day_start,
-        )
-    ).scalar_one()
-    return int(login_count) + int(reminder_count)
-
-
 def _claim_reminder_row(
     db: Session,
     *,
@@ -72,14 +62,14 @@ def _claim_reminder_row(
     now: datetime,
     stale_cutoff: datetime,
     max_attempts: int,
-    daily_cap: int,
+    reminder_cap: int,
 ) -> tuple[int | None, bool]:
     """Insert or claim a reminder row before sending.
 
     Returns `(reminder_id, hit_daily_cap)`.
     """
     day_start = _utc_day_start(now)
-    if _emails_sent_today(db, day_start) >= daily_cap:
+    if count_emails_sent_today(db, day_start) >= reminder_cap:
         return None, True
 
     insert_fn = pg_insert if _is_postgresql(db) else sqlite_insert
@@ -160,7 +150,7 @@ def _claim_with_guard(
     now: datetime,
     stale_cutoff: datetime,
     max_attempts: int,
-    daily_cap: int,
+    reminder_cap: int,
 ) -> tuple[int | None, bool]:
     if _is_postgresql(db):
         return _claim_reminder_row(
@@ -171,7 +161,7 @@ def _claim_with_guard(
             now=now,
             stale_cutoff=stale_cutoff,
             max_attempts=max_attempts,
-            daily_cap=daily_cap,
+            reminder_cap=reminder_cap,
         )
     with _SQLITE_REMINDER_LOCK:
         return _claim_reminder_row(
@@ -182,7 +172,7 @@ def _claim_with_guard(
             now=now,
             stale_cutoff=stale_cutoff,
             max_attempts=max_attempts,
-            daily_cap=daily_cap,
+            reminder_cap=reminder_cap,
         )
 
 
@@ -249,7 +239,13 @@ def send_deadline_reminders(
     ).scalars().all()
 
     if not drives:
-        return ReminderRunResponse(sent=0, failed=0, skipped=0, stopped_due_to_daily_cap=False)
+        return ReminderRunResponse(
+            sent=0,
+            failed=0,
+            skipped=0,
+            stopped_due_to_daily_cap=False,
+            has_more=False,
+        )
 
     drive_ids = [d.id for d in drives]
     applied_pairs = set(
@@ -260,11 +256,15 @@ def send_deadline_reminders(
         ).all()
     )
     users = db.execute(select(User).order_by(User.id.asc())).scalars().all()
+    reminder_cap = max(0, settings.global_daily_email_cap - settings.login_daily_reserve)
+    started_at = time.monotonic()
 
     sent_count = 0
     failed_count = 0
     skipped_count = 0
+    attempts_in_run = 0
     stopped_due_to_daily_cap = False
+    has_more = False
 
     for drive in drives:
         deadline_utc = as_utc(drive.deadline_at)
@@ -273,7 +273,7 @@ def send_deadline_reminders(
         deadline_ist = _format_deadline_ist(deadline_utc)
 
         for user in users:
-            if derive_role(user.email, settings) is None:
+            if derive_role(user.email, settings) != "student":
                 skipped_count += 1
                 continue
             if (user.id, drive.id) in applied_pairs:
@@ -285,6 +285,33 @@ def send_deadline_reminders(
                 skipped_count += 1
                 continue
 
+            if (
+                attempts_in_run >= settings.reminder_batch_size
+                or (time.monotonic() - started_at) >= settings.reminder_run_max_seconds
+            ):
+                # Check if this candidate would actually need sending before setting has_more.
+                existing_row = db.execute(
+                    select(Reminder).where(
+                        Reminder.user_id == user.id,
+                        Reminder.drive_id == drive.id,
+                        Reminder.deadline_at == deadline_utc,
+                    )
+                ).scalar_one_or_none()
+                already_done = existing_row is not None and (
+                    existing_row.status == "sent"
+                    or existing_row.attempts >= settings.reminder_max_attempts
+                    or (
+                        existing_row.status == "pending"
+                        and existing_row.claimed_at is not None
+                        and as_utc(existing_row.claimed_at) > stale_cutoff
+                    )
+                )
+                if already_done:
+                    skipped_count += 1
+                    continue
+                has_more = True
+                break
+
             reminder_id, hit_cap = _claim_with_guard(
                 db,
                 user_id=user.id,
@@ -293,12 +320,13 @@ def send_deadline_reminders(
                 now=now,
                 stale_cutoff=stale_cutoff,
                 max_attempts=settings.reminder_max_attempts,
-                daily_cap=settings.global_daily_email_cap,
+                reminder_cap=reminder_cap,
             )
             if hit_cap:
                 logger.warning(
-                    "Daily email cap (%s) reached during reminder run; stopping and leaving remaining reminders for retry",
+                    "Daily email cap (%s, reserve=%s) reached during reminder run; stopping and leaving remaining reminders for retry",
                     settings.global_daily_email_cap,
+                    settings.login_daily_reserve,
                 )
                 stopped_due_to_daily_cap = True
                 break
@@ -307,6 +335,7 @@ def send_deadline_reminders(
                 skipped_count += 1
                 continue
 
+            attempts_in_run += 1
             try:
                 email_sender.send_drive_reminder(
                     user.email,
@@ -329,7 +358,7 @@ def send_deadline_reminders(
             _mark_sent(db, reminder_id, utcnow())
             sent_count += 1
 
-        if stopped_due_to_daily_cap:
+        if stopped_due_to_daily_cap or has_more:
             break
 
     return ReminderRunResponse(
@@ -337,4 +366,5 @@ def send_deadline_reminders(
         failed=failed_count,
         skipped=skipped_count,
         stopped_due_to_daily_cap=stopped_due_to_daily_cap,
+        has_more=has_more,
     )

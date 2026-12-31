@@ -169,6 +169,7 @@ export const api = {
       ...opts,
     }),
   listDrives: (opts) => apiRequest("/drives", opts),
+  getDrivesOverview: (opts) => apiRequest("/drives/overview", opts),
   getDrive: (driveId, opts) => apiRequest(`/drives/${driveId}`, opts),
   createDrive: (payload, opts) =>
     apiRequest("/drives", {

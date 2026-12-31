@@ -5,14 +5,28 @@ import Header from "./components/Header.jsx";
 import { AlertCircleIcon, CapIcon } from "./components/Icons.jsx";
 import LoginScreen from "./components/LoginScreen.jsx";
 import ProfileScreen from "./components/ProfileScreen.jsx";
+import SpcOverviewScreen from "./components/SpcOverviewScreen.jsx";
 import SpcScreen from "./components/SpcScreen.jsx";
 
-const KNOWN_ROUTES = new Set(["/", "/drives", "/profile", "/spc", "/login"]);
+const KNOWN_ROUTES = new Set(["/", "/drives", "/profile", "/spc", "/spc/overview", "/login"]);
 
-function normalizePath(pathname) {
+function isManagerRole(role) {
+  return role === "spc" || role === "admin";
+}
+
+function defaultRouteForUser(user) {
+  return isManagerRole(user?.role) ? "/spc" : "/drives";
+}
+
+function normalizePath(pathname, role = null) {
   const cleaned = (pathname || "/").replace(/\/+$/, "") || "/";
-  if (!KNOWN_ROUTES.has(cleaned)) return "/drives";
-  return cleaned === "/" ? "/drives" : cleaned;
+  if (!KNOWN_ROUTES.has(cleaned)) {
+    return isManagerRole(role) ? "/spc" : "/drives";
+  }
+  if (cleaned === "/") {
+    return isManagerRole(role) ? "/spc" : "/drives";
+  }
+  return cleaned;
 }
 
 export default function App() {
@@ -27,23 +41,27 @@ export default function App() {
     () => typeof navigator !== "undefined" && navigator.onLine === false
   );
 
-  const navigate = useCallback((nextPath, { replace = false } = {}) => {
-    const normalized = normalizePath(nextPath);
-    if (window.location.pathname !== normalized) {
-      if (replace) window.history.replaceState(null, "", normalized);
-      else window.history.pushState(null, "", normalized);
-    }
-    setRoute(normalized);
-    window.scrollTo({ top: 0, behavior: "auto" });
-  }, []);
+  const navigate = useCallback(
+    (nextPath, { replace = false, role = null } = {}) => {
+      const effectiveRole = role ?? user?.role ?? null;
+      const normalized = normalizePath(nextPath, effectiveRole);
+      if (window.location.pathname !== normalized) {
+        if (replace) window.history.replaceState(null, "", normalized);
+        else window.history.pushState(null, "", normalized);
+      }
+      setRoute(normalized);
+      window.scrollTo({ top: 0, behavior: "auto" });
+    },
+    [user?.role]
+  );
 
   useEffect(() => {
     function handlePopState() {
-      setRoute(normalizePath(window.location.pathname));
+      setRoute(normalizePath(window.location.pathname, user?.role ?? null));
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, []);
+  }, [user?.role]);
 
   useEffect(() => {
     function onOffline() {
@@ -76,9 +94,14 @@ export default function App() {
       const me = await api.me({ onSlow: setWakingUp, skipAuthRedirect: true });
       setUser(me);
       setSessionMessage("");
-      const currentPath = normalizePath(window.location.pathname);
+      const currentPath = normalizePath(window.location.pathname, me.role);
+      const manager = isManagerRole(me.role);
       if (currentPath === "/login") {
-        navigate("/drives", { replace: true });
+        navigate(defaultRouteForUser(me), { replace: true, role: me.role });
+      } else if (manager && (currentPath === "/drives" || currentPath === "/profile")) {
+        navigate("/spc", { replace: true, role: me.role });
+      } else if (!manager && (currentPath === "/spc" || currentPath === "/spc/overview")) {
+        navigate("/drives", { replace: true, role: me.role });
       }
     } catch (err) {
       if (err.status === 401) {
@@ -103,7 +126,10 @@ export default function App() {
   function handleSignedIn(signedInUser) {
     setUser(signedInUser);
     setSessionMessage("");
-    navigate("/drives", { replace: true });
+    navigate(defaultRouteForUser(signedInUser), {
+      replace: true,
+      role: signedInUser.role,
+    });
   }
 
   const handleProfileSaved = useCallback((updatedUser) => {
@@ -123,6 +149,23 @@ export default function App() {
       setSessionMessage("");
       navigate("/login", { replace: true });
     }
+  }
+
+  function renderAuthenticatedView() {
+    const manager = isManagerRole(user?.role);
+    if (manager) {
+      if (route === "/spc/overview") {
+        return <SpcOverviewScreen user={user} onNavigate={navigate} />;
+      }
+      return <SpcScreen user={user} onNavigate={navigate} />;
+    }
+    if (route === "/profile") {
+      return <ProfileScreen user={user} onProfileSaved={handleProfileSaved} />;
+    }
+    if (route === "/spc" || route === "/spc/overview") {
+      return <SpcScreen user={user} onNavigate={navigate} />;
+    }
+    return <DashboardScreen onNavigate={navigate} />;
   }
 
   return (
@@ -175,12 +218,8 @@ export default function App() {
           </section>
         ) : !user || route === "/login" ? (
           <LoginScreen sessionMessage={sessionMessage} onSignedIn={handleSignedIn} />
-        ) : route === "/profile" ? (
-          <ProfileScreen user={user} onProfileSaved={handleProfileSaved} />
-        ) : route === "/spc" ? (
-          <SpcScreen user={user} onNavigate={navigate} />
         ) : (
-          <DashboardScreen onNavigate={navigate} />
+          renderAuthenticatedView()
         )}
       </main>
     </div>

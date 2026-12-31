@@ -15,9 +15,14 @@ from app.auth import AuthenticatedUser, SESSION_COOKIE_NAME, require_roles
 from app.config import ConfigError, load_settings
 from app.email_sender import BrevoEmailSender, EmailSendError
 from app.main import create_app
-from app.models import Base, LoginCode, User
+from app.models import Base, Drive, LoginCode, Reminder, User
 from app.routes_auth import GENERIC_REQUEST_CODE_MESSAGE
-from app.security import create_session_token, derive_role, verify_session_token
+from app.security import (
+    create_session_token,
+    derive_role,
+    extract_client_ip,
+    verify_session_token,
+)
 from tests.conftest import make_test_env
 
 ORIGIN = "http://localhost:5173"
@@ -125,6 +130,7 @@ def test_open_testing_regex_allows_any_valid_email_but_rejects_extra_text(tmp_pa
     app, sender, _ = _make_auth_app(
         tmp_path,
         STUDENT_EMAIL_REGEX=r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$",
+        APPROVED_STUDENT_EMAILS="test.user+1@gmail.com",
     )
     with TestClient(app, base_url="https://testserver") as client:
         ok = client.post(
@@ -275,6 +281,7 @@ def test_cooldown_daily_per_email_limit_and_global_daily_cap(tmp_path: Path):
         LOGIN_CODE_COOLDOWN_SECONDS="60",
         LOGIN_CODE_DAILY_LIMIT_PER_EMAIL="2",
         GLOBAL_DAILY_EMAIL_CAP="3",
+        LOGIN_DAILY_RESERVE="1",
     )
     with TestClient(app, base_url="https://testserver") as client:
         # 1st send succeeds
@@ -516,6 +523,7 @@ def test_missing_expired_and_tampered_session_return_401(tmp_path: Path):
 def test_role_checks_and_immediate_spc_revocation(tmp_path: Path):
     app, sender, _ = _make_auth_app(
         tmp_path,
+        APPROVED_STUDENT_EMAILS="202512001@dau.ac.in",
         SPC_EMAILS="spc@dau.ac.in,202512005@dau.ac.in",
         ADMIN_EMAILS="admin@dau.ac.in",
     )
@@ -526,17 +534,18 @@ def test_role_checks_and_immediate_spc_revocation(tmp_path: Path):
         assert client.get("/test/spc-only").status_code == 403
         assert client.get("/test/admin-only").status_code == 403
 
-        # Student who is also SPC can access SPC endpoint, not admin
+        # SPC (even with a student-pattern email, not on approved student list) can access SPC endpoint, not admin
         _login(client, sender, "202512005@dau.ac.in")
         assert client.get("/auth/me").json()["role"] == "spc"
         assert client.get("/test/spc-only").status_code == 200
         assert client.get("/test/admin-only").status_code == 403
 
-        # Removing student from SPC_EMAILS revokes SPC access immediately
+        # Moving email from SPC_EMAILS to APPROVED_STUDENT_EMAILS revokes SPC access immediately
         updated_settings = load_settings(
             make_test_env(
                 DATABASE_URL=app.state.settings.database_url,
                 CORS_ORIGINS=ORIGIN,
+                APPROVED_STUDENT_EMAILS="202512001@dau.ac.in,202512005@dau.ac.in",
                 SPC_EMAILS="spc@dau.ac.in",
                 ADMIN_EMAILS="admin@dau.ac.in",
             ),
@@ -578,3 +587,167 @@ def test_derive_role_priority():
 def test_invalid_cookie_secure_env_fails():
     with pytest.raises(ConfigError):
         load_settings(make_test_env(COOKIE_SECURE="maybe"), load_dotenv_files=False)
+
+
+def test_student_must_match_regex_and_be_on_approved_list_on_login_and_every_request(
+    tmp_path: Path,
+):
+    app, sender, _ = _make_auth_app(
+        tmp_path,
+        APPROVED_STUDENT_EMAILS="202512001@dau.ac.in",
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        # 202512999@dau.ac.in matches regex but is NOT on APPROVED_STUDENT_EMAILS -> no email sent.
+        r_unlisted = client.post(
+            "/auth/request-code",
+            json={"email": "202512999@dau.ac.in"},
+            headers=ORIGIN_HEADERS,
+        )
+        assert r_unlisted.status_code == 200
+        assert r_unlisted.json() == {"message": GENERIC_REQUEST_CODE_MESSAGE}
+        assert sender.sent == []
+
+        # Approved student logs in.
+        _login(client, sender, "202512001@dau.ac.in")
+        assert client.get("/auth/me").status_code == 200
+
+        # Removing student from APPROVED_STUDENT_EMAILS revokes access on the next request.
+        app.state.settings = load_settings(
+            make_test_env(
+                DATABASE_URL=app.state.settings.database_url,
+                CORS_ORIGINS=ORIGIN,
+                APPROVED_STUDENT_EMAILS="202512002@dau.ac.in",
+            ),
+            load_dotenv_files=False,
+        )
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_extract_client_ip_ignores_spoofed_headers():
+    # Direct connection (trusted_proxy_count=0): X-Forwarded-For is completely ignored.
+    assert extract_client_ip("198.51.100.10", "203.0.113.99, 10.0.0.1", 0) == "198.51.100.10"
+    # Behind 1 trusted proxy: rightmost entry is used; leftmost spoofed IP is ignored.
+    assert extract_client_ip("10.0.0.2", "1.2.3.4, 203.0.113.55", 1) == "203.0.113.55"
+    # Behind 2 trusted proxies: 2nd from right is used.
+    assert extract_client_ip("10.0.0.2", "1.2.3.4, 203.0.113.55, 198.51.100.2", 2) == "203.0.113.55"
+    # Invalid header falls back to peer_host.
+    assert extract_client_ip("198.51.100.10", "not-an-ip", 1) == "198.51.100.10"
+
+
+def test_per_ip_limit_allows_whole_batch_on_one_wifi_and_stops_made_up_roll_spam(
+    tmp_path: Path,
+):
+    approved = ",".join(f"202512{i:03d}@dau.ac.in" for i in range(1, 16))
+    app, sender, _ = _make_auth_app(
+        tmp_path,
+        APPROVED_STUDENT_EMAILS=approved,
+        TRUSTED_PROXY_COUNT="1",
+        LOGIN_IP_MAX_REQUESTS="12",
+        LOGIN_IP_WINDOW_SECONDS="3600",
+        GLOBAL_DAILY_EMAIL_CAP="250",
+    )
+    wifi_headers = {**ORIGIN_HEADERS, "X-Forwarded-For": "203.0.113.77"}
+    with TestClient(app, base_url="https://testserver") as client:
+        # 10 different approved students from the same campus Wi-Fi IP all succeed.
+        for i in range(1, 11):
+            r = client.post(
+                "/auth/request-code",
+                json={"email": f"202512{i:03d}@dau.ac.in"},
+                headers=wifi_headers,
+            )
+            assert r.status_code == 200
+        assert len(sender.sent) == 10
+
+        # 2 made-up roll numbers consume the remaining 2 IP slots without sending emails.
+        for roll in ("202512901@dau.ac.in", "202512902@dau.ac.in"):
+            r = client.post("/auth/request-code", json={"email": roll}, headers=wifi_headers)
+            assert r.status_code == 200
+        assert len(sender.sent) == 10
+
+        # 13th request from the same IP (even with a spoofed leftmost XFF!) is throttled.
+        spoofed_headers = {**ORIGIN_HEADERS, "X-Forwarded-For": "1.1.1.1, 203.0.113.77"}
+        throttled = client.post(
+            "/auth/request-code",
+            json={"email": "202512011@dau.ac.in"},
+            headers=spoofed_headers,
+        )
+        assert throttled.status_code == 200
+        assert throttled.json() == {"message": GENERIC_REQUEST_CODE_MESSAGE}
+        assert len(sender.sent) == 10
+
+        # A different IP still works.
+        other_ip = {**ORIGIN_HEADERS, "X-Forwarded-For": "203.0.113.88"}
+        ok = client.post(
+            "/auth/request-code",
+            json={"email": "202512011@dau.ac.in"},
+            headers=other_ip,
+        )
+        assert ok.status_code == 200
+        assert len(sender.sent) == 11
+
+
+def test_shared_daily_cap_counts_sent_reminders_toward_login_cap(tmp_path: Path):
+    app, sender, _ = _make_auth_app(
+        tmp_path,
+        GLOBAL_DAILY_EMAIL_CAP="3",
+        LOGIN_DAILY_RESERVE="1",
+    )
+    now = datetime.now(timezone.utc)
+    with app.state.session_factory() as db:
+        u = User(email="202512001@dau.ac.in")
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        d = Drive(
+            company="Acme",
+            role_title="SDE",
+            deadline_at=now + timedelta(hours=5),
+            created_by=u.id,
+            updated_by=u.id,
+            updated_at=now,
+        )
+        db.add(d)
+        db.commit()
+        db.refresh(d)
+        for idx in range(2):
+            db.add(
+                Reminder(
+                    user_id=u.id,
+                    drive_id=d.id,
+                    deadline_at=now + timedelta(hours=5 + idx),
+                    status="sent",
+                    sent_at=now,
+                )
+            )
+        db.commit()
+
+    with TestClient(app, base_url="https://testserver") as client:
+        # 2 reminders sent + 1 login = 3 (hits shared cap of 3).
+        client.post(
+            "/auth/request-code",
+            json={"email": "202512001@dau.ac.in"},
+            headers=ORIGIN_HEADERS,
+        )
+        assert len(sender.sent) == 1
+
+        # Next login for another student is blocked by shared daily cap.
+        client.post(
+            "/auth/request-code",
+            json={"email": "202512002@dau.ac.in"},
+            headers=ORIGIN_HEADERS,
+        )
+        assert len(sender.sent) == 1
+
+
+def test_wildcard_approved_student_list_with_open_regex_allows_any_valid_email(tmp_path: Path):
+    app, sender, _ = _make_auth_app(
+        tmp_path,
+        STUDENT_EMAIL_REGEX=r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$",
+        APPROVED_STUDENT_EMAILS="*",
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client, sender, "someone@gmail.com")
+        me = client.get("/auth/me")
+        assert me.status_code == 200
+        assert me.json()["email"] == "someone@gmail.com"
+        assert me.json()["role"] == "student"

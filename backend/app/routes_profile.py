@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from app.auth import AuthenticatedUser, get_current_user, verify_origin
+from app.auth import AuthenticatedUser, require_roles, verify_origin
 from app.db import get_db
 from app.eligibility import as_utc
 from app.schemas import CurrentUserResponse, ProfileUpdateRequest
@@ -33,7 +33,7 @@ def _to_user_response(current: AuthenticatedUser) -> CurrentUserResponse:
 
 @router.get("", response_model=CurrentUserResponse)
 def get_own_profile(
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser = Depends(require_roles("student")),
 ) -> CurrentUserResponse:
     return _to_user_response(current)
 
@@ -45,7 +45,7 @@ def get_own_profile(
 )
 def update_own_profile(
     payload: ProfileUpdateRequest,
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser = Depends(require_roles("student")),
     db: Session = Depends(get_db),
 ) -> CurrentUserResponse:
     user = current.user

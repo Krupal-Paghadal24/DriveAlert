@@ -156,6 +156,7 @@ def test_eligible_and_incomplete_profile_emailed_once_skipping_applied_ineligibl
     app, sender = _make_app(tmp_path)
     with app.state.session_factory() as db:
         spc = _seed_user(db, "spc@dau.ac.in")
+        admin = _seed_user(db, "admin@dau.ac.in")
         eligible_u = _seed_user(db, "202512001@dau.ac.in", cgpa="8.2")
         incomplete_u = _seed_user(db, "202512002@dau.ac.in", cgpa=None)
         ineligible_u = _seed_user(db, "202512003@dau.ac.in", cgpa="6.5")
@@ -170,19 +171,18 @@ def test_eligible_and_incomplete_profile_emailed_once_skipping_applied_ineligibl
         db.add(Application(user_id=applied_u.id, drive_id=due_drive.id))
         db.commit()
 
-        assert ineligible_u.id and disallowed_u.id
+        assert admin.id and ineligible_u.id and disallowed_u.id
 
     with TestClient(app, base_url="https://testserver") as client:
         r1 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
         assert r1.status_code == 200
         body = r1.json()
-        # spc, eligible_u, incomplete_u receive reminders (3 total)
-        assert body["sent"] == 3
+        # Only eligible_u and incomplete_u receive reminders (spc & admin are management-only).
+        assert body["sent"] == 2
         assert body["failed"] == 0
 
         sent_emails = [item["to_email"] for item in sender.reminders]
         assert set(sent_emails) == {
-            "spc@dau.ac.in",
             eligible_u.email,
             incomplete_u.email,
         }
@@ -193,7 +193,7 @@ def test_eligible_and_incomplete_profile_emailed_once_skipping_applied_ineligibl
         r2 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
         assert r2.status_code == 200
         assert r2.json()["sent"] == 0
-        assert len(sender.reminders) == 3
+        assert len(sender.reminders) == 2
 
 
 def test_overlapping_runs_and_insert_before_send(tmp_path: Path):
@@ -224,9 +224,9 @@ def test_overlapping_runs_and_insert_before_send(tmp_path: Path):
         responses = list(pool.map(call_endpoint, range(2)))
 
     assert all(r.status_code == 200 for r in responses)
-    assert sum(r.json()["sent"] for r in responses) == 2
-    assert len(sender.reminders) == 2
-    assert observed_pending == ["pending", "pending"]
+    assert sum(r.json()["sent"] for r in responses) == 1
+    assert len(sender.reminders) == 1
+    assert observed_pending == ["pending"]
 
 
 def test_bad_address_does_not_stop_others_and_retries_up_to_3_attempts(tmp_path: Path):
@@ -239,12 +239,12 @@ def test_bad_address_does_not_stop_others_and_retries_up_to_3_attempts(tmp_path:
         _seed_drive(db, spc.id, company="RetryCo", hours_from_now=10, min_cgpa="7.0")
 
     with TestClient(app, base_url="https://testserver") as client:
-        # Attempt 1: bad_user fails (attempts=1), good_user & spc succeed.
+        # Attempt 1: bad_user fails (attempts=1), good_user succeeds (spc is skipped).
         r1 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
         assert r1.status_code == 200
-        assert r1.json()["sent"] == 2
+        assert r1.json()["sent"] == 1
         assert r1.json()["failed"] == 1
-        assert {m["to_email"] for m in sender.reminders} == {"spc@dau.ac.in", good_user.email}
+        assert {m["to_email"] for m in sender.reminders} == {good_user.email}
 
         # Attempt 2 & 3: bad_user retried and fails (attempts -> 2 -> 3).
         r2 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
@@ -297,9 +297,9 @@ def test_recover_stuck_pending_and_skip_fresh_pending(tmp_path: Path):
     with TestClient(app, base_url="https://testserver") as client:
         res = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
         assert res.status_code == 200
-        # spc (new) + stale_u (recovered) = 2; fresh_u skipped
-        assert res.json()["sent"] == 2
-        assert {m["to_email"] for m in sender.reminders} == {"spc@dau.ac.in", stale_u.email}
+        # stale_u (recovered) = 1; fresh_u and spc skipped
+        assert res.json()["sent"] == 1
+        assert {m["to_email"] for m in sender.reminders} == {stale_u.email}
 
 
 def test_changed_deadline_creates_new_reminder(tmp_path: Path):
@@ -311,7 +311,7 @@ def test_changed_deadline_creates_new_reminder(tmp_path: Path):
 
     with TestClient(app, base_url="https://testserver") as client:
         r1 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
-        assert r1.json()["sent"] == 2
+        assert r1.json()["sent"] == 1
 
         # Update drive deadline by +4 hours.
         with app.state.session_factory() as db:
@@ -323,14 +323,14 @@ def test_changed_deadline_creates_new_reminder(tmp_path: Path):
             db.commit()
 
         r2 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
-        assert r2.json()["sent"] == 2
+        assert r2.json()["sent"] == 1
 
     with app.state.session_factory() as db:
         rows = db.execute(
             select(Reminder).where(Reminder.user_id == student.id, Reminder.drive_id == drive.id)
         ).scalars().all()
         assert len(rows) == 2
-        assert len(sender.reminders) == 4
+        assert len(sender.reminders) == 2
 
 
 def test_daily_email_cap_stops_logs_and_leaves_rest_for_retry(tmp_path: Path, monkeypatch):
@@ -345,7 +345,7 @@ def test_daily_email_cap_stops_logs_and_leaves_rest_for_retry(tmp_path: Path, mo
 
     monkeypatch.setattr(routes_reminders.logger, "warning", capture_warning)
 
-    app, sender = _make_app(tmp_path, GLOBAL_DAILY_EMAIL_CAP="3")
+    app, sender = _make_app(tmp_path, GLOBAL_DAILY_EMAIL_CAP="3", LOGIN_DAILY_RESERVE="0")
     with app.state.session_factory() as db:
         spc = _seed_user(db, "spc@dau.ac.in")
         _seed_user(db, "202512001@dau.ac.in", cgpa="8.5")
@@ -373,7 +373,7 @@ def test_daily_email_cap_stops_logs_and_leaves_rest_for_retry(tmp_path: Path, mo
     assert len(sender.reminders) == 2
     assert any("Daily email cap" in msg for msg in warnings_logged)
 
-    # Backdate earlier emails to yesterday -> remaining 2 users get sent on next run.
+    # Backdate earlier emails to yesterday -> remaining 1 student gets sent on next run (spc is skipped).
     with app.state.session_factory() as db:
         yesterday = datetime.now(timezone.utc) - timedelta(days=1)
         db.execute(update(LoginCode).values(created_at=yesterday))
@@ -383,9 +383,9 @@ def test_daily_email_cap_stops_logs_and_leaves_rest_for_retry(tmp_path: Path, mo
     with TestClient(app, base_url="https://testserver") as client:
         res2 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
     assert res2.status_code == 200
-    assert res2.json()["sent"] == 2
+    assert res2.json()["sent"] == 1
     assert res2.json()["stopped_due_to_daily_cap"] is False
-    assert len(sender.reminders) == 4
+    assert len(sender.reminders) == 3
 
 
 def test_brevo_send_drive_reminder_single_recipient_and_error_handling():
@@ -427,3 +427,89 @@ def test_brevo_send_drive_reminder_single_recipient_and_error_handling():
             eligibility_status="incomplete_profile",
             reasons=["CGPA is missing — complete your profile"],
         )
+
+
+def test_login_reserve_protects_login_quota_when_reminders_hit_cap(tmp_path: Path):
+    app, sender = _make_app(
+        tmp_path,
+        GLOBAL_DAILY_EMAIL_CAP="4",
+        LOGIN_DAILY_RESERVE="2",
+    )
+    with app.state.session_factory() as db:
+        spc = _seed_user(db, "spc@dau.ac.in")
+        _seed_user(db, "202512001@dau.ac.in", cgpa="8.5")
+        _seed_user(db, "202512002@dau.ac.in", cgpa="8.5")
+        _seed_user(db, "202512003@dau.ac.in", cgpa="8.5")
+        _seed_drive(db, spc.id, company="ReserveCo", hours_from_now=10, min_cgpa="7.0")
+
+    with TestClient(app, base_url="https://testserver") as client:
+        # Reminders stop at 4 - 2 = 2 emails; has_more is False so workflow doesn't spin.
+        r_rem = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET})
+        assert r_rem.status_code == 200
+        assert r_rem.json()["sent"] == 2
+        assert r_rem.json()["stopped_due_to_daily_cap"] is True
+        assert r_rem.json()["has_more"] is False
+
+        # Students can still use the 2 reserved login slots!
+        for email in ("202512001@dau.ac.in", "202512002@dau.ac.in"):
+            r_login = client.post(
+                "/auth/request-code",
+                json={"email": email},
+                headers={"Origin": "http://localhost:5173"},
+            )
+            assert r_login.status_code == 200
+        assert len(sender.login_codes) == 2
+
+        # 3rd login hits the shared daily cap of 4.
+        client.post(
+            "/auth/request-code",
+            json={"email": "202512003@dau.ac.in"},
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert len(sender.login_codes) == 2
+
+
+def test_batch_limit_prioritizes_nearest_deadline_and_avoids_endless_loop_on_failures(
+    tmp_path: Path,
+):
+    sender = FakeEmailSender(fail_emails={"202512001@dau.ac.in"})
+    app, _ = _make_app(
+        tmp_path,
+        sender=sender,
+        REMINDER_BATCH_SIZE="2",
+        REMINDER_MAX_ATTEMPTS="3",
+    )
+    with app.state.session_factory() as db:
+        spc = _seed_user(db, "spc@dau.ac.in")
+        _seed_user(db, "202512001@dau.ac.in", cgpa="8.5")
+        _seed_user(db, "202512002@dau.ac.in", cgpa="8.5")
+        # Near-deadline drive (10 minutes left) and later drive (12 hours left).
+        _seed_drive(db, spc.id, company="LaterCo", hours_from_now=12, min_cgpa="7.0")
+        _seed_drive(db, spc.id, company="UrgentCo", hours_from_now=10 / 60, min_cgpa="7.0")
+
+    with TestClient(app, base_url="https://testserver") as client:
+        # Batch 1: sends 2 attempts for UrgentCo first (001 fails, 002 succeeds), has_more=True.
+        b1 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET}).json()
+        assert b1["sent"] == 1
+        assert b1["failed"] == 1
+        assert b1["has_more"] is True
+        assert [m["company"] for m in sender.reminders] == ["UrgentCo"]
+
+        # Batch 2: retries 001 on UrgentCo (fails, attempts=2) + fails 001 on LaterCo? No, 001 is on UrgentCo then LaterCo:
+        # 001 UrgentCo (fail, attempts=2) + spc skipped + 001 LaterCo (fail, attempts=1), has_more=True.
+        b2 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET}).json()
+        assert b2["sent"] == 0
+        assert b2["failed"] == 2
+        assert b2["has_more"] is True
+
+        # Batch 3: 001 UrgentCo (fail, attempts=3 -> maxed out) + 001 LaterCo (fail, attempts=2), has_more=True.
+        b3 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET}).json()
+        assert b3["sent"] == 0
+        assert b3["failed"] == 2
+        assert b3["has_more"] is True
+
+        # Batch 4: 001 LaterCo (fail, attempts=3 -> maxed out) + 002 LaterCo (sent), has_more=False!
+        b4 = client.post("/reminders/send", headers={"X-Reminder-Secret": REMINDER_SECRET}).json()
+        assert b4["sent"] == 1
+        assert b4["failed"] == 1
+        assert b4["has_more"] is False

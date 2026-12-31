@@ -729,3 +729,122 @@ def test_double_click_mark_applied_creates_one_row_and_unknown_drive_404(tmp_pat
     )
     assert student.post(f"/drives/{unknown}/apply", headers=ORIGIN_HEADERS).status_code == 404
     assert student.delete(f"/drives/{unknown}/apply", headers=ORIGIN_HEADERS).status_code == 404
+
+
+def test_spc_and_admin_are_management_only_and_blocked_from_student_endpoints(tmp_path: Path):
+    app, sender = _make_app(tmp_path)
+    spc = _login_client(app, sender, SPC_EMAIL)
+    admin = _login_client(app, sender, ADMIN_EMAIL)
+    student = _login_client(app, sender, STUDENT_A)
+
+    drive = _create_drive(spc, company="MgmtCo")
+
+    for mgr in (spc, admin):
+        assert mgr.get("/profile").status_code == 403
+        assert mgr.patch("/profile", json={"name": "Nope"}, headers=ORIGIN_HEADERS).status_code == 403
+        assert mgr.post(f"/drives/{drive['id']}/apply", headers=ORIGIN_HEADERS).status_code == 403
+        assert mgr.delete(f"/drives/{drive['id']}/apply", headers=ORIGIN_HEADERS).status_code == 403
+        assert mgr.get("/applications").status_code == 403
+
+        # Drive list/detail omit student eligibility & applied status for managers.
+        listed = mgr.get("/drives").json()[0]
+        assert listed["eligibility"] is None
+        assert listed["applied"] is None
+        assert listed["applied_at"] is None
+        detail = mgr.get(f"/drives/{drive['id']}").json()
+        assert detail["eligibility"] is None
+        assert detail["applied"] is None
+
+    # Student still gets eligibility/applied, and gets 403 on overview.
+    s_detail = student.get(f"/drives/{drive['id']}").json()
+    assert s_detail["eligibility"] is not None
+    assert s_detail["applied"] is False
+    assert student.get("/drives/overview").status_code == 403
+
+
+def test_spc_overview_counts_approved_including_never_logged_in_and_never_shows_marks(
+    tmp_path: Path,
+):
+    db_file = tmp_path / "overview_test.db"
+    approved = "202512001@dau.ac.in,202512002@dau.ac.in,202512003@dau.ac.in,202512004@dau.ac.in"
+    env = make_test_env(
+        DATABASE_URL=f"sqlite:///{db_file}",
+        CORS_ORIGINS=ORIGIN,
+        SPC_EMAILS=SPC_EMAIL,
+        ADMIN_EMAILS=ADMIN_EMAIL,
+        APPROVED_STUDENT_EMAILS=approved,
+    )
+    settings = load_settings(env, load_dotenv_files=False)
+    sender = FakeEmailSender()
+    app = create_app(settings, email_sender=sender)
+    Base.metadata.create_all(app.state.engine)
+
+    spc = _login_client(app, sender, SPC_EMAIL)
+    admin = _login_client(app, sender, ADMIN_EMAIL)
+    s1 = _login_client(app, sender, "202512001@dau.ac.in")
+    s2 = _login_client(app, sender, "202512002@dau.ac.in")
+    s3 = _login_client(app, sender, "202512003@dau.ac.in")
+    # 202512004@dau.ac.in NEVER logs in!
+
+    # Seed an unapproved user row in DB to ensure it is NOT counted.
+    with app.state.session_factory() as db:
+        db.add(User(email="outsider@gmail.com", name="Outsider", cgpa=Decimal("9.9")))
+        db.commit()
+
+    # s1: eligible + applied; s2: ineligible + not applied; s3: incomplete profile + not applied; s4: never logged in.
+    s1.patch(
+        "/profile",
+        json={
+            "name": "Alice",
+            "cgpa": "8.50",
+            "active_backlogs": 0,
+            "tenth_pct": "85",
+            "twelfth_pct": "85",
+            "grad_pct": "80",
+        },
+        headers=ORIGIN_HEADERS,
+    )
+    s2.patch(
+        "/profile",
+        json={"name": "Bob", "cgpa": "6.00"},
+        headers=ORIGIN_HEADERS,
+    )
+    s3.patch(
+        "/profile",
+        json={"name": "Charlie"},
+        headers=ORIGIN_HEADERS,
+    )
+
+    drive = _create_drive(spc, company="OverviewCo", min_cgpa="7.5")
+    s1.post(f"/drives/{drive['id']}/apply", headers=ORIGIN_HEADERS)
+
+    for mgr in (spc, admin):
+        resp = mgr.get("/drives/overview")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert len(payload["items"]) == 1
+        item = payload["items"][0]
+
+        assert item["total_approved_students"] == 4
+        assert item["eligible_count"] == 1
+        assert item["ineligible_count"] == 1
+        assert item["incomplete_profile_count"] == 2  # s3 + never-logged-in s4
+        assert item["applied_count"] == 1
+        assert item["not_applied_count"] == 3
+
+        assert item["eligible_students"] == [{"name": "Alice", "email": "202512001@dau.ac.in"}]
+        assert item["applied_students"] == [{"name": "Alice", "email": "202512001@dau.ac.in"}]
+        assert [s["email"] for s in item["not_applied_students"]] == [
+            "202512002@dau.ac.in",
+            "202512003@dau.ac.in",
+            "202512004@dau.ac.in",
+        ]
+        assert [s["email"] for s in item["incomplete_profile_students"]] == [
+            "202512003@dau.ac.in",
+            "202512004@dau.ac.in",
+        ]
+
+        # Ensure marks are never present anywhere in the serialized overview response.
+        raw_text = resp.text
+        for forbidden_key in ("cgpa", "active_backlogs", "tenth_pct", "twelfth_pct", "grad_pct"):
+            assert forbidden_key not in raw_text

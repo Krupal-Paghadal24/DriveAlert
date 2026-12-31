@@ -1,8 +1,8 @@
-name: Hourly Deadline Reminders
+name: Deadline Reminders
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -12,9 +12,9 @@ concurrency:
 jobs:
   send-reminders:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Trigger reminder endpoint
+      - name: Trigger reminder batches
         env:
           REMINDER_URL: ${{ secrets.REMINDER_URL }}
           REMINDER_SECRET: ${{ secrets.REMINDER_SECRET }}
@@ -24,39 +24,73 @@ jobs:
             exit 1
           fi
 
-          max_attempts=4
-          attempt=1
-          while [ "$attempt" -le "$max_attempts" ]; do
-            echo "Attempt $attempt of $max_attempts..."
-            response_file=$(mktemp)
-            http_code=$(curl -sS -o "$response_file" -w "%{http_code}" \
-              --connect-timeout 30 \
-              --max-time 120 \
-              -X POST \
-              -H "X-Reminder-Secret: $REMINDER_SECRET" \
-              "$REMINDER_URL" || echo "000")
+          max_calls=10
+          call_num=1
 
-            if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
-              echo "Reminder run succeeded (HTTP $http_code):"
-              cat "$response_file"
-              echo ""
+          while [ "$call_num" -le "$max_calls" ]; do
+            echo "Batch call $call_num of $max_calls..."
+            max_retries=4
+            retry=1
+            succeeded=0
+            response_body=""
+
+            while [ "$retry" -le "$max_retries" ]; do
+              response_file=$(mktemp)
+              http_code=$(curl -sS -o "$response_file" -w "%{http_code}" \
+                --connect-timeout 30 \
+                --max-time 120 \
+                -X POST \
+                -H "X-Reminder-Secret: $REMINDER_SECRET" \
+                "$REMINDER_URL" || echo "000")
+
+              if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+                response_body=$(cat "$response_file")
+                rm -f "$response_file"
+                succeeded=1
+                break
+              fi
+
+              echo "Call $call_num attempt $retry failed with HTTP $http_code"
               rm -f "$response_file"
-              exit 0
-            fi
 
-            echo "Attempt $attempt failed with HTTP $http_code"
-            rm -f "$response_file"
+              # Do not retry client/auth errors such as 401 or 404.
+              if [ "$http_code" -ge 400 ] && [ "$http_code" -lt 500 ]; then
+                exit 1
+              fi
 
-            # Do not retry client/auth errors such as 401 or 404.
-            if [ "$http_code" -ge 400 ] && [ "$http_code" -lt 500 ]; then
+              if [ "$retry" -lt "$max_retries" ]; then
+                sleep 20
+              fi
+              retry=$((retry + 1))
+            done
+
+            if [ "$succeeded" -ne 1 ]; then
+              echo "Batch call $call_num failed after $max_retries attempts."
               exit 1
             fi
 
-            if [ "$attempt" -lt "$max_attempts" ]; then
-              sleep 20
+            echo "Batch $call_num result: $response_body"
+
+            should_continue=$(RESPONSE_BODY="$response_body" python3 - <<'PY'
+import json, os, sys
+try:
+    data = json.loads(os.environ["RESPONSE_BODY"])
+except Exception:
+    print("false")
+    sys.exit(0)
+has_more = bool(data.get("has_more"))
+capped = bool(data.get("stopped_due_to_daily_cap"))
+print("true" if (has_more and not capped) else "false")
+PY
+)
+
+            if [ "$should_continue" != "true" ]; then
+              echo "Reminder run complete."
+              exit 0
             fi
-            attempt=$((attempt + 1))
+
+            call_num=$((call_num + 1))
           done
 
-          echo "All $max_attempts attempts failed."
-          exit 1
+          echo "Reached max calls ($max_calls) for this run; remaining reminders will continue on the next scheduled run."
+          exit 0

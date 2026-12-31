@@ -19,7 +19,8 @@ from app.auth import (
 from app.config import Settings
 from app.db import get_db
 from app.email_sender import EmailSendError, EmailSender
-from app.models import LoginCode, User, utcnow
+from app.models import LoginCode, LoginIpRequest, User, utcnow
+from app.quota import count_emails_sent_today
 from app.schemas import (
     CurrentUserResponse,
     GenericMessageResponse,
@@ -29,6 +30,7 @@ from app.schemas import (
 from app.security import (
     clean_email_input,
     derive_role,
+    extract_client_ip,
     generate_login_code,
     hash_login_code,
     verify_login_code_hash,
@@ -65,6 +67,16 @@ def _utc_day_start(now: datetime) -> datetime:
 def _is_postgresql(db: Session) -> bool:
     bind = db.get_bind()
     return bind.dialect.name == "postgresql"
+
+
+@contextmanager
+def _ip_limit_guard(db: Session, client_ip: str):
+    if _is_postgresql(db):
+        db.execute(select(func.pg_advisory_xact_lock(_advisory_lock_key(f"drivealert:ip:{client_ip}"))))
+        yield
+    else:
+        with _SQLITE_AUTH_LOCK:
+            yield
 
 
 @contextmanager
@@ -118,21 +130,38 @@ def request_code(
     settings: Settings = request.app.state.settings
     email_sender: EmailSender = request.app.state.email_sender
 
+    now = utcnow()
+    client_ip = extract_client_ip(
+        request.client.host if request.client else None,
+        request.headers.get("x-forwarded-for"),
+        settings.trusted_proxy_count,
+    )
+    ip_window_cutoff = now - timedelta(seconds=settings.login_ip_window_seconds)
+    with _ip_limit_guard(db, client_ip):
+        ip_recent_count = db.execute(
+            select(func.count(LoginIpRequest.id)).where(
+                LoginIpRequest.ip_address == client_ip,
+                LoginIpRequest.created_at > ip_window_cutoff,
+            )
+        ).scalar_one()
+        if ip_recent_count >= settings.login_ip_max_requests:
+            db.rollback()
+            return GenericMessageResponse(message=GENERIC_REQUEST_CODE_MESSAGE)
+        db.add(LoginIpRequest(ip_address=client_ip, created_at=now))
+        db.commit()
+
     email = clean_email_input(payload.email)
     role = derive_role(email, settings) if email is not None else None
     if email is None or role is None:
         return GenericMessageResponse(message=GENERIC_REQUEST_CODE_MESSAGE)
 
-    now = utcnow()
     day_start = _utc_day_start(now)
     cooldown_cutoff = now - timedelta(seconds=settings.login_code_cooldown_seconds)
     raw_code: str | None = None
     login_code_id: int | None = None
 
     with _request_code_guard(db, email):
-        global_today_count = db.execute(
-            select(func.count(LoginCode.id)).where(LoginCode.created_at >= day_start)
-        ).scalar_one()
+        global_today_count = count_emails_sent_today(db, day_start)
         if global_today_count >= settings.global_daily_email_cap:
             db.rollback()
             return GenericMessageResponse(message=GENERIC_REQUEST_CODE_MESSAGE)

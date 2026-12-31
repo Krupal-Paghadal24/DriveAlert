@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -34,9 +35,49 @@ def derive_role(email: str, settings: Settings) -> Role | None:
         return "admin"
     if cleaned in settings.spc_emails:
         return "spc"
-    if settings.student_email_pattern.fullmatch(cleaned) is not None:
+    if settings.student_email_pattern.fullmatch(cleaned) is not None and (
+        settings.allow_any_student_matching_regex
+        or cleaned in settings.approved_student_emails
+    ):
         return "student"
     return None
+
+
+def _parse_ip(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+
+def extract_client_ip(
+    peer_host: str | None,
+    x_forwarded_for: str | None,
+    trusted_proxy_count: int,
+) -> str:
+    """Determine the client IP without trusting spoofable leftmost headers.
+
+    When `trusted_proxy_count == 0`, proxy headers are ignored and only the
+    direct TCP peer (`peer_host`) is used. When `trusted_proxy_count > 0`,
+    only the `trusted_proxy_count`-th IP from the right of `X-Forwarded-For`
+    is trusted, ignoring any client-supplied entries on the left.
+    """
+    if trusted_proxy_count > 0 and x_forwarded_for:
+        parts = [part.strip() for part in x_forwarded_for.split(",") if part.strip()]
+        if len(parts) >= trusted_proxy_count:
+            candidate = _parse_ip(parts[-trusted_proxy_count])
+            if candidate is not None:
+                return candidate
+
+    peer_ip = _parse_ip(peer_host)
+    if peer_ip is not None:
+        return peer_ip
+    return "unknown"
 
 
 def generate_login_code() -> str:

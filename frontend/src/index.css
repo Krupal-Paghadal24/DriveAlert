@@ -1198,6 +1198,112 @@ textarea {
   color: var(--text-muted);
 }
 
+/* SPC Overview */
+.overview-grid {
+  margin-top: 1rem;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.overview-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.overview-stat:hover {
+  border-color: var(--border-strong);
+  background: #ebf3ee;
+}
+
+.overview-stat-active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.overview-stat-value {
+  font-size: 1.35rem;
+  font-weight: 800;
+  line-height: 1.1;
+  color: var(--text);
+}
+
+.overview-stat-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.overview-hint {
+  margin: 0.75rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-subtle);
+}
+
+.overview-list-panel {
+  margin-top: 0.95rem;
+  padding: 0.95rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.overview-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.overview-list-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.overview-student-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.overview-student-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.overview-student-name {
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.overview-student-email {
+  font-size: 0.83rem;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
 /* Narrow phone responsiveness */
 @media (max-width: 640px) {
   .topbar-inner {
@@ -1272,5 +1378,9 @@ textarea {
   .modal-card {
     padding: 1.2rem;
     border-radius: 18px;
+  }
+
+  .overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -38,7 +39,14 @@ def test_empty_spc_and_admin_lists_allowed_when_present():
 
 @pytest.mark.parametrize(
     "var_name",
-    ["DATABASE_URL", "SESSION_SECRET", "STUDENT_EMAIL_REGEX", "SPC_EMAILS", "ADMIN_EMAILS"],
+    [
+        "DATABASE_URL",
+        "SESSION_SECRET",
+        "STUDENT_EMAIL_REGEX",
+        "APPROVED_STUDENT_EMAILS",
+        "SPC_EMAILS",
+        "ADMIN_EMAILS",
+    ],
 )
 def test_missing_required_env_var_raises(var_name: str):
     env = make_test_env()
@@ -51,13 +59,46 @@ def test_missing_required_env_var_raises(var_name: str):
 
 @pytest.mark.parametrize(
     "var_name",
-    ["DATABASE_URL", "SESSION_SECRET", "STUDENT_EMAIL_REGEX"],
+    ["DATABASE_URL", "SESSION_SECRET", "STUDENT_EMAIL_REGEX", "APPROVED_STUDENT_EMAILS"],
 )
 def test_blank_required_env_var_raises(var_name: str):
     env = make_test_env(**{var_name: "   "})
     with pytest.raises(ConfigError) as exc_info:
         load_settings(env, load_dotenv_files=False)
     assert var_name in str(exc_info.value)
+
+
+def test_empty_approved_student_list_items_raises():
+    env = make_test_env(APPROVED_STUDENT_EMAILS=" , , ")
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings(env, load_dotenv_files=False)
+    assert "APPROVED_STUDENT_EMAILS" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("role_var", ["SPC_EMAILS", "ADMIN_EMAILS"])
+def test_overlapping_approved_student_and_manager_email_raises(role_var: str):
+    env = make_test_env(
+        APPROVED_STUDENT_EMAILS="202512001@dau.ac.in,202512002@dau.ac.in",
+        **{role_var: "202512002@dau.ac.in"},
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings(env, load_dotenv_files=False)
+    assert "APPROVED_STUDENT_EMAILS" in str(exc_info.value)
+
+
+def test_login_daily_reserve_cannot_exceed_global_cap():
+    env = make_test_env(GLOBAL_DAILY_EMAIL_CAP="50", LOGIN_DAILY_RESERVE="51")
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings(env, load_dotenv_files=False)
+    assert "LOGIN_DAILY_RESERVE" in str(exc_info.value)
+
+
+def test_env_example_excludes_open_testing_comment_and_vite_api_url():
+    repo_root = Path(__file__).resolve().parents[2]
+    content = (repo_root / ".env.example").read_text(encoding="utf-8")
+    assert "open testing" not in content.lower()
+    assert "VITE_API_URL" not in content
+    assert "APPROVED_STUDENT_EMAILS=" in content
 
 
 def test_invalid_student_email_regex_raises():
